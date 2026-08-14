@@ -20,6 +20,7 @@ import org.apache.gluten.backendsapi.{BackendsApiManager, IteratorApi}
 import org.apache.gluten.backendsapi.velox.VeloxIteratorApi.unescapePathName
 import org.apache.gluten.config.{GlutenConfig, VeloxConfig}
 import org.apache.gluten.execution._
+import org.apache.gluten.fs.{S3CredentialsJniWrapper, S3VendedCredentialExtractor}
 import org.apache.gluten.iterator.Iterators
 import org.apache.gluten.metrics.{IMetrics, IteratorMetricsJniWrapper}
 import org.apache.gluten.sql.shims.SparkShimLoader
@@ -140,12 +141,25 @@ class VeloxIteratorApi extends IteratorApi with Logging {
     // Only serialize plan once, save lots time when plan is complex.
     val planByteArray = wsCtx.root.toProtobuf.toByteArray
 
+    // Collected once per stage on the driver; credentials themselves are resolved per task on the
+    // executor so that vended credentials get refreshed rather than snapshotted here.
+    val storageConf = if (VeloxConfig.get.s3VendedCredentialsEnabled) {
+      leaves
+        .collect { case scan: BasicScanExecTransformer => scan.getStorageConf }
+        .flatten
+        .distinct
+        .toArray
+    } else {
+      Array.empty[(String, Map[String, String])]
+    }
+
     splitInfos.zipWithIndex.map {
       case (splitInfos, index) =>
         GlutenPartition(
           index,
           planByteArray,
-          splitInfos.toArray
+          splitInfos.toArray,
+          storageConf = storageConf
         )
     }
   }
@@ -196,6 +210,29 @@ class VeloxIteratorApi extends IteratorApi with Logging {
     NativePlanEvaluator.injectWriteFilesTempPath(path, fileName)
   }
 
+  /**
+   * Resolves the storage credentials for this task's scans and installs them in the native
+   * credential store, so the native reader authenticates the same way vanilla Spark would.
+   *
+   * Runs on the executor, once per task: the underlying Hadoop credential provider caches per JVM,
+   * and resolving here (rather than at planning time) is what lets a vended credential be refreshed
+   * before it expires.
+   */
+  private def installStorageCredentials(partition: GlutenPartition): Unit = {
+    partition.storageConf.foreach {
+      case (rootPath, fsProperties) =>
+        S3VendedCredentialExtractor.resolve(rootPath, fsProperties).foreach {
+          credentials =>
+            S3CredentialsJniWrapper.updateCredentials(
+              credentials.pathPrefix,
+              credentials.accessKey,
+              credentials.secretKey,
+              credentials.sessionToken,
+              credentials.expiryMillis)
+        }
+    }
+  }
+
   /** Generate Iterator[ColumnarBatch] for first stage. */
   override def genFirstStageIterator(
       inputPartition: BaseGlutenPartition,
@@ -214,6 +251,8 @@ class VeloxIteratorApi extends IteratorApi with Logging {
     val columnarNativeIterators = inputIterators.map {
       iter => new ColumnarBatchInIterator(BackendsApiManager.getBackendName, iter.asJava)
     }
+
+    installStorageCredentials(inputPartition.asInstanceOf[GlutenPartition])
 
     val extraConf = Map(GlutenConfig.COLUMNAR_CUDF_ENABLED.key -> enableCudf.toString).asJava
     val transKernel = NativePlanEvaluator.create(BackendsApiManager.getBackendName, extraConf)

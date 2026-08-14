@@ -53,6 +53,10 @@
 #include "utils/GpuBufferBatchResizer.h"
 #endif
 
+#ifdef ENABLE_S3
+#include "filesystem/GlutenS3CredentialStore.h"
+#endif
+
 using namespace gluten;
 using namespace facebook;
 
@@ -166,6 +170,29 @@ JNIEXPORT void JNICALL Java_org_apache_gluten_udf_UdfJniWrapper_registerFunction
     jclass) {
   JNI_METHOD_START
   jniRegisterFunctionSignatures(env);
+  JNI_METHOD_END()
+}
+
+JNIEXPORT void JNICALL Java_org_apache_gluten_fs_S3CredentialsJniWrapper_updateCredentials( // NOLINT
+    JNIEnv* env,
+    jclass,
+    jstring pathPrefix,
+    jstring accessKey,
+    jstring secretKey,
+    jstring sessionToken,
+    jlong expiryMillis) {
+  JNI_METHOD_START
+#ifdef ENABLE_S3
+  GlutenS3CredentialStore::get().put(
+      jStringToCString(env, pathPrefix),
+      S3Credential{
+          jStringToCString(env, accessKey),
+          jStringToCString(env, secretKey),
+          jStringToCString(env, sessionToken),
+          static_cast<int64_t>(expiryMillis)});
+#else
+  LOG(WARNING) << "Ignoring S3 credentials pushed from JVM: this build has S3 support disabled.";
+#endif
   JNI_METHOD_END()
 }
 

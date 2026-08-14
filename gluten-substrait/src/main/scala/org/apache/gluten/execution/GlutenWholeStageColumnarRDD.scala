@@ -40,7 +40,12 @@ case class GlutenPartition(
     plan: Array[Byte],
     splitInfos: Array[SplitInfo] = Array.empty[SplitInfo],
     files: Array[String] =
-      Array.empty[String] // touched files, for implementing UDF input_file_name
+      Array.empty[String], // touched files, for implementing UDF input_file_name
+    // Per-source (rootPath, fs.* properties) collected from the scans in this stage, used by the
+    // backend to resolve storage credentials on the executor. See
+    // BasicScanExecTransformer.getStorageConf.
+    storageConf: Array[(String, Map[String, String])] =
+      Array.empty[(String, Map[String, String])]
 ) extends BaseGlutenPartition {
 
   override def preferredLocations(): Array[String] =

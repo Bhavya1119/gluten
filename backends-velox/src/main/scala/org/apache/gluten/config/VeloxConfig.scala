@@ -117,6 +117,8 @@ class VeloxConfig(conf: SQLConf) extends GlutenConfig(conf) {
   def enableGpuAsyncShuffleReader: Boolean = getConf(ENABLE_GPU_ASYNC_SHUFFLE_READER)
 
   def gpuAsyncReaderMaxPrefetchBytes: Long = getConf(GPU_ASYNC_SHUFFLE_READER_MAX_PREFETCH_BYTES)
+
+  def s3VendedCredentialsEnabled: Boolean = getConf(S3_VENDED_CREDENTIALS_ENABLED)
 }
 
 object VeloxConfig extends ConfigRegistry {
@@ -629,6 +631,17 @@ object VeloxConfig extends ConfigRegistry {
       .doc("Retry mode for AWS s3 connection error: legacy, standard and adaptive.")
       .stringConf
       .createWithDefault("legacy")
+
+  val S3_VENDED_CREDENTIALS_ENABLED =
+    buildStaticConf("spark.gluten.velox.s3VendedCredentialsEnabled")
+      .doc(
+        "If true, native S3 access uses the credentials resolved on the JVM side for each " +
+          "scanned table, instead of only the static spark.hadoop.fs.s3a.* configuration. " +
+          "Required for catalog-vended (STS) credentials, e.g. Unity Catalog or Iceberg REST " +
+          "credential vending, whose session token cannot be expressed statically. Falls back " +
+          "to the static configuration when a table carries no credentials of its own.")
+      .booleanConf
+      .createWithDefault(false)
 
   val S3_UPLOAD_PART_ASYNC =
     buildStaticConf("spark.gluten.velox.s3UploadPartAsync")

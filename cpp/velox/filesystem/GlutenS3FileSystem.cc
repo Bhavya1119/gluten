@@ -17,6 +17,8 @@
 
 #include "filesystem/GlutenS3FileSystem.h"
 
+#include "filesystem/GlutenS3CredentialStore.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -183,11 +185,44 @@ std::optional<std::shared_ptr<Aws::Client::RetryStrategy>> getRetryStrategy(
   return std::nullopt;
 }
 
-std::shared_ptr<Aws::Auth::AWSCredentialsProvider> getCredentialsProvider(const filesystems::S3Config& s3Config) {
-  VELOX_USER_CHECK(
-      !s3Config.credentialsProvider().has_value(),
-      "Gluten async S3 multipart upload does not support custom AWS credentials providers yet.");
+/// Serves credentials pushed down from the JVM (see GlutenS3CredentialStore) for
+/// the bucket this client talks to. The AWS SDK asks the provider on every
+/// signed request, so a credential refreshed by the JVM takes effect without
+/// evicting the cached S3FileSystem / S3Client.
+///
+/// Falls back to the statically configured credentials (access key / secret key,
+/// IAM role, instance credentials, AWS default chain) whenever the JVM has not
+/// pushed anything for the bucket, so enabling this provider never takes
+/// capability away from an existing deployment.
+class GlutenVendedCredentialsProvider : public Aws::Auth::AWSCredentialsProvider {
+ public:
+  GlutenVendedCredentialsProvider(
+      std::string bucket,
+      std::shared_ptr<Aws::Auth::AWSCredentialsProvider> fallback)
+      : bucket_(std::move(bucket)), fallback_(std::move(fallback)) {}
 
+  Aws::Auth::AWSCredentials GetAWSCredentials() override {
+    const auto credential = GlutenS3CredentialStore::get().findForBucket(bucket_);
+    if (!credential.has_value()) {
+      return fallback_->GetAWSCredentials();
+    }
+    Aws::Auth::AWSCredentials credentials(
+        filesystems::awsString(credential->accessKey),
+        filesystems::awsString(credential->secretKey),
+        filesystems::awsString(credential->sessionToken));
+    if (credential->expiryMillis > 0) {
+      credentials.SetExpiration(Aws::Utils::DateTime(static_cast<int64_t>(credential->expiryMillis)));
+    }
+    return credentials;
+  }
+
+ private:
+  const std::string bucket_;
+  const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> fallback_;
+};
+
+std::shared_ptr<Aws::Auth::AWSCredentialsProvider> createStaticCredentialsProvider(
+    const filesystems::S3Config& s3Config) {
   auto accessKey = s3Config.accessKey();
   auto secretKey = s3Config.secretKey();
   const auto iamRole = s3Config.iamRole();
@@ -216,6 +251,27 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> getCredentialsProvider(const 
   }
 
   return std::make_shared<Aws::Auth::DefaultAWSCredentialsProviderChain>();
+}
+
+std::shared_ptr<Aws::Auth::AWSCredentialsProvider> createVendedCredentialsProvider(
+    const filesystems::S3Config& s3Config) {
+  return std::make_shared<GlutenVendedCredentialsProvider>(
+      s3Config.bucket(), createStaticCredentialsProvider(s3Config));
+}
+
+std::shared_ptr<Aws::Auth::AWSCredentialsProvider> getCredentialsProvider(const filesystems::S3Config& s3Config) {
+  const auto credentialsProvider = s3Config.credentialsProvider();
+  if (credentialsProvider.has_value()) {
+    // Resolved locally instead of going through velox's factory registry: the
+    // registry is only consulted by velox's own S3 client, and the write client
+    // below is built by Gluten.
+    VELOX_USER_CHECK(
+        credentialsProvider.value() == kGlutenVendedCredentialsProvider,
+        "Gluten async S3 multipart upload does not support custom AWS credentials providers yet: {}",
+        credentialsProvider.value());
+    return createVendedCredentialsProvider(s3Config);
+  }
+  return createStaticCredentialsProvider(s3Config);
 }
 
 std::shared_ptr<Aws::S3::S3Client> createWriteClient(const std::shared_ptr<filesystems::S3Config>& s3Config) {
@@ -651,6 +707,14 @@ std::unique_ptr<velox::WriteFile> GlutenS3FileSystem::openFileForWrite(
 }
 
 void registerGlutenS3FileSystem(filesystems::CacheKeyFn cacheKeyFunc) {
+  // velox throws when a provider name is registered twice, and this function is
+  // also called from tests within a single process.
+  static std::once_flag credentialsProviderOnce;
+  std::call_once(credentialsProviderOnce, []() {
+    filesystems::registerCredentialsProvider(
+        kGlutenVendedCredentialsProvider,
+        [](const filesystems::S3Config& s3Config) { return createVendedCredentialsProvider(s3Config); });
+  });
   filesystems::registerS3FileSystem(std::move(cacheKeyFunc), glutenS3FileSystemFactory);
 }
 

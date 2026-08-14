@@ -160,6 +160,21 @@ abstract class FileSourceScanExecTransformerBase(
     FileIndexUtil.getRootPath(relation.location)
   }
 
+  /**
+   * Ships the `fs.*` relation options along with the table's root paths. Delta forwards
+   * catalog-vended credential properties (`fs.s3a.*`, `fs.unitycatalog.*`, ...) through
+   * `relation.options`, and Spark itself layers them over the session Hadoop configuration via
+   * `newHadoopConfWithOptions` when reading this relation.
+   */
+  override def getStorageConf: Seq[(String, Map[String, String])] = {
+    val fsOptions = relation.options.filter { case (key, _) => key.startsWith("fs.") }
+    if (fsOptions.isEmpty) {
+      Seq.empty
+    } else {
+      FileIndexUtil.getRootPath(relation.location).map(rootPath => rootPath -> fsOptions)
+    }
+  }
+
   override protected def doValidateInternal(): ValidationResult = {
     if (
       !metadataColumns.isEmpty && !BackendsApiManager.getSettings.supportNativeMetadataColumns()

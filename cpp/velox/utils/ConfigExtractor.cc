@@ -29,6 +29,10 @@
 #include "velox/dwio/dwrf/common/Config.h"
 #include "velox/dwio/parquet/common/ParquetConfig.h"
 
+#ifdef ENABLE_S3
+#include "filesystem/GlutenS3CredentialStore.h"
+#endif
+
 namespace gluten {
 
 namespace {
@@ -56,6 +60,12 @@ void getS3HiveConfig(
 
   // Log location of AWS C++ SDK
   const std::string kVeloxS3LogLocation = "spark.gluten.velox.s3LogLocation";
+
+  // Whether native readers/writers should use the S3 credentials resolved on the
+  // JVM side (catalog-vended credentials, custom Hadoop credential providers,
+  // assumed roles, ...) instead of only the static spark.hadoop.fs.s3a.* keys.
+  const std::string kVeloxS3VendedCredentialsEnabled = "spark.gluten.velox.s3VendedCredentialsEnabled";
+  constexpr bool kVeloxS3VendedCredentialsEnabledDefault = false;
 
   // Whether to upload S3 multipart parts asynchronously.
   const std::string kVeloxS3UploadPartAsync = "spark.gluten.velox.s3UploadPartAsync";
@@ -132,8 +142,18 @@ void getS3HiveConfig(
   setFromEnvOrConfigIfPresent("AWS_ENDPOINT", S3Config::Keys::kEndpoint);
   setFromEnvOrConfigIfPresent("AWS_MAX_ATTEMPTS", S3Config::Keys::kMaxAttempts);
   setFromEnvOrConfigIfPresent("AWS_RETRY_MODE", S3Config::Keys::kRetryMode);
-  setFromEnvOrConfigIfPresent("AWS_ACCESS_KEY_ID", S3Config::Keys::kAccessKey);
-  setFromEnvOrConfigIfPresent("AWS_SECRET_ACCESS_KEY", S3Config::Keys::kSecretKey);
+  // S3Config has no session-token key, so mapping an STS access key / secret pair
+  // out of the environment would drop the token and every request would fail with
+  // 403. Leave the credentials to the AWS default chain instead, which reads all
+  // three variables.
+  if (std::getenv("AWS_SESSION_TOKEN") == nullptr) {
+    setFromEnvOrConfigIfPresent("AWS_ACCESS_KEY_ID", S3Config::Keys::kAccessKey);
+    setFromEnvOrConfigIfPresent("AWS_SECRET_ACCESS_KEY", S3Config::Keys::kSecretKey);
+  } else {
+    LOG(INFO) << "STARTUP: AWS_SESSION_TOKEN is set, leaving S3 credentials to the AWS default provider chain.";
+    setConfigIfPresent(S3Config::Keys::kAccessKey);
+    setConfigIfPresent(S3Config::Keys::kSecretKey);
+  }
   setConfigIfPresent(S3Config::Keys::kUseInstanceCredentials);
   setConfigIfPresent(S3Config::Keys::kIamRole);
   setConfigIfPresent(S3Config::Keys::kIamRoleSessionName);
@@ -144,6 +164,14 @@ void getS3HiveConfig(
   setConfigIfPresent(S3Config::Keys::kConnectTimeout);
   setConfigIfPresent(S3Config::Keys::kEndpointRegion);
   setConfigIfPresent(S3Config::Keys::kIMDSEnabled);
+
+  // Route credential resolution through Gluten's provider, which serves the
+  // credentials the JVM pushes down per table and falls back to the static
+  // configuration above when there are none. Required for STS credentials, whose
+  // session token cannot be expressed through S3Config.
+  if (conf->get<bool>(kVeloxS3VendedCredentialsEnabled, kVeloxS3VendedCredentialsEnabledDefault)) {
+    hiveConfMap[S3Config::baseConfigKey(S3Config::Keys::kCredentialsProvider)] = kGlutenVendedCredentialsProvider;
+  }
 
   hiveConfMap[S3Config::kS3LogLevel] = conf->get<std::string>(kVeloxAwsSdkLogLevel, kVeloxAwsSdkLogLevelDefault);
   hiveConfMap[S3Config::baseConfigKey(S3Config::Keys::kUseProxyFromEnv)] =

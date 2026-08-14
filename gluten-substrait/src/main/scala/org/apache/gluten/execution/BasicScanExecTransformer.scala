@@ -95,6 +95,17 @@ trait BasicScanExecTransformer extends LeafTransformSupport with BaseDataSource 
   /** Returns the file format properties. */
   def getProperties: Map[String, String] = Map.empty
 
+  /**
+   * Per-source Hadoop properties the native side may need in order to reach storage, as
+   * `(rootPath, fs.* properties)` pairs.
+   *
+   * Catalogs that vend credentials (Unity Catalog, Iceberg REST, ...) attach them to the table
+   * rather than to SparkConf, so a native scan cannot see them. Backends that support it ship these
+   * to the executor and resolve credentials there. Empty means "nothing table-specific", i.e. the
+   * backend's global storage configuration already applies.
+   */
+  def getStorageConf: Seq[(String, Map[String, String])] = Seq.empty
+
   def getInputStats: Option[InputStats] = Option.empty
 
   override def getSplitInfos: Seq[SplitInfo] = {
